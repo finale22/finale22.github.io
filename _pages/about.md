@@ -25,9 +25,7 @@ latest_posts:
 ---
 
 <div id="intro-video-block" class="intro-video-wrapper">
-  <video class="intro-video" autoplay muted loop playsinline>
-    <source src="{{ '/assets/video/traininthecity.mp4' | relative_url }}" type="video/mp4">
-  </video>
+  <iframe class="intro-fireworks" src="{{ '/assets/html/fireworks.html' | relative_url }}" title="ASCII fireworks animation"></iframe>
 </div>
 
 <script>

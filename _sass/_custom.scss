@@ -1,5 +1,5 @@
 .intro-video-wrapper {
-  width: min(100%, 400px);
+  width: min(100%, 600px);
   margin: 0 auto 2rem auto;
   border-radius: 18px;
   overflow: hidden;
@@ -10,6 +10,13 @@
   width: 100%;
   height: auto;
   display: block;
+}
+
+.intro-fireworks {
+  display: block;
+  width: 100%;
+  aspect-ratio: 420 / 314;
+  border: 0;
 }
 
 .slider {
