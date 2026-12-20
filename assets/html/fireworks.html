@@ -1,0 +1,1879 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ASCII 불꽃놀이 축제</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #04061a;
+      }
+    </style>
+  </head>
+  <body>
+    <!--
+  ASCII 불꽃놀이 축제 (fireworks.py를 브라우저용으로 옮긴 것)
+
+  [쓰는 법 1] 이 파일을 블로그에 올리고 iframe으로 넣기
+      <iframe src="fireworks.html" style="width:100%;height:480px;border:0" title="불꽃놀이"></iframe>
+
+  [쓰는 법 2] 블로그 HTML 편집기에 아래 "붙여넣기 시작"부터 "붙여넣기 끝"까지를 그대로 붙여넣기
+      높이는 div의 height 값을 바꾸면 된다 (예: 100vh -> 480px).
+
+  설정 (div의 data- 속성, 또는 주소 뒤 ?once=1&seed=7 처럼):
+      data-seed="7"     같은 숫자면 같은 공연
+      data-once="1"     한 번만 공연하고 마지막 장면에서 멈춤 (기본은 무한 반복)
+      data-cell="8"     글자 한 칸의 가로 크기(px). 비우면 화면 크기에 맞춰 자동
+      data-bloom="0"    글자 주변 빛번짐 끄기
+      data-still="5.4"  움직이지 않고 그 시각(초)의 장면만 보여주기
+
+  동작:
+      - 화면을 클릭하면 멈춤/재생
+      - 화면 밖으로 스크롤되거나 탭이 가려지면 자동으로 멈춘다 (블로그 속도에 영향 없음)
+      - 방문자가 "움직임 줄이기"를 켜 두었으면 오프닝 장면을 정지 화면으로 보여주고, 클릭하면 재생
+-->
+    <!-- ===================== 붙여넣기 시작 ===================== -->
+    <div data-fireworks-festival style="position: relative; width: 100%; height: 100vh; overflow: hidden; background: #04061a; cursor: pointer"></div>
+    <script>
+      (function () {
+        "use strict";
+        if (window.FireworksFestival) {
+          // 두 번 붙여넣어도 한 번만 정의
+          window.FireworksFestival.init();
+          return;
+        }
+
+        // ------------------------------------------------------------------
+        // 물리 상수 (가로 한 칸 = 1 단위. 세로 한 줄은 ASPECT 단위)
+        // ------------------------------------------------------------------
+        var ASPECT = 2.0,
+          INV_A = 1 / ASPECT;
+        var G = 26.0; // 불티에 작용하는 중력 (단위/초^2)
+        var WIND = 1.0; // 오른쪽으로 부는 약한 바람
+        var SOFT_CAP = 4500,
+          HARD_CAP = 9000;
+        var TAU = Math.PI * 2;
+
+        var PALETTE = {
+          red: [1.0, 0.16, 0.12],
+          crimson: [1.0, 0.1, 0.32],
+          orange: [1.0, 0.46, 0.08],
+          gold: [1.0, 0.72, 0.26],
+          yellow: [1.0, 0.93, 0.3],
+          lime: [0.62, 1.0, 0.2],
+          green: [0.22, 1.0, 0.38],
+          cyan: [0.16, 0.92, 1.0],
+          blue: [0.3, 0.48, 1.0],
+          purple: [0.74, 0.34, 1.0],
+          pink: [1.0, 0.4, 0.78],
+          white: [1.0, 0.97, 0.9],
+          silver: [0.84, 0.9, 1.0],
+        };
+        var BRIGHT = Object.keys(PALETTE);
+        var RAINBOW = ["red", "orange", "yellow", "green", "cyan", "blue", "purple"];
+        var PAIRS = [
+          ["red", "gold"],
+          ["green", "white"],
+          ["blue", "silver"],
+          ["purple", "pink"],
+          ["cyan", "yellow"],
+          ["crimson", "lime"],
+          ["orange", "blue"],
+          ["pink", "cyan"],
+        ];
+        var WILLOW = [1.0, 0.56, 0.16],
+          WILLOW_DIM = [1.0, 0.42, 0.1];
+        var KAMURO = [1.0, 0.8, 0.48],
+          KAMURO_DIM = [1.0, 0.66, 0.32];
+        var TAIL = [1.0, 0.62, 0.26],
+          WHITE = PALETTE.white;
+        var STEEL = 0,
+          DECK = 1,
+          HANGER = 2,
+          PIER = 3,
+          CABLE = 4,
+          BEACON = 5;
+
+        function makeRng(seed) {
+          // 시드가 같으면 같은 수열 (mulberry32)
+          var a = seed >>> 0;
+          function random() {
+            a = (a + 0x6d2b79f5) >>> 0;
+            var t = a;
+            t = Math.imul(t ^ (t >>> 15), t | 1);
+            t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+          }
+          return {
+            random: random,
+            choice: function (arr) {
+              return arr[Math.floor(random() * arr.length)];
+            },
+            uniform: function (lo, hi) {
+              return lo + (hi - lo) * random();
+            },
+            randrange: function (n) {
+              return Math.floor(random() * n);
+            },
+          };
+        }
+
+        function col(c, rng) {
+          if (c == null) return PALETTE[rng.choice(BRIGHT)];
+          if (typeof c === "string") return PALETTE[c];
+          return c;
+        }
+
+        // 구 표면에 고르게 놓인 n개 방향을 화면에 투영 (가장자리가 진한 실제 포탄 모양)
+        function sphereDirs(n, rnd) {
+          var ga = Math.PI * (3 - Math.sqrt(5)),
+            off = rnd() * TAU,
+            out = new Array(n);
+          for (var i = 0; i < n; i++) {
+            var z = 1 - (2 * (i + 0.5)) / n,
+              r = Math.sqrt(Math.max(0, 1 - z * z)),
+              a = i * ga + off;
+            out[i] = [r * Math.cos(a), r * Math.sin(a)];
+          }
+          return out;
+        }
+
+        function rot(px, py, a) {
+          var ca = Math.cos(a),
+            sa = Math.sin(a);
+          return [px * ca - py * sa, px * sa + py * ca];
+        }
+
+        function hsv(h, s, v) {
+          var i = Math.floor(h * 6) % 6,
+            f = h * 6 - Math.floor(h * 6);
+          var p = v * (1 - s),
+            q = v * (1 - s * f),
+            t = v * (1 - s * (1 - f));
+          return [
+            [v, t, p],
+            [q, v, p],
+            [p, v, t],
+            [p, q, v],
+            [t, p, v],
+            [v, p, q],
+          ][i];
+        }
+
+        function q4(v) {
+          v = v | 0;
+          if (v > 252) v = 252;
+          else if (v < 0) v = 0;
+          return v & 0xfc;
+        }
+
+        var styleCache = new Map();
+        function rgbStyle(r, g, b) {
+          var key = (r << 16) | (g << 8) | b,
+            s = styleCache.get(key);
+          if (s === undefined) {
+            s = "rgb(" + r + "," + g + "," + b + ")";
+            styleCache.set(key, s);
+          }
+          return s;
+        }
+
+        // ------------------------------------------------------------------
+        // 입자
+        // ------------------------------------------------------------------
+        function Particle(x, y, vx, vy, life, c, bright, dragf, grav) {
+          this.x = x;
+          this.y = y;
+          this.vx = vx;
+          this.vy = vy;
+          this.age = 0;
+          this.life = life;
+          this.c = c;
+          this.c2 = null;
+          this.tchange = 1e9; // 이 나이가 되면 c2로 변색
+          this.bright = bright;
+          this.dragf = dragf;
+          this.grav = grav;
+          this.emit = 0;
+          this.acc = 0;
+          this.spark = null; // 꼬리 불티
+          this.flicker = 0;
+          this.strobe = 0;
+          this.phase = 0;
+          this.onDeath = null; // 수명이 끝날 때 (분열, 폭발)
+          this.hz = 0.006; // 연기(잔광)로 남기는 비율
+          this.fade = 0.35; // 수명 마지막 몇 %에서 어두워지는지
+          this.glyph = null; // 상승 중인 포탄은 '|'로 그린다
+        }
+
+        // ------------------------------------------------------------------
+        // 장면: 빛 버퍼, 연기, 다리, 별
+        // ------------------------------------------------------------------
+        function Scene(W, H, seed) {
+          this.W = W;
+          this.H = H;
+          var B = Math.max(5, Math.round(H * 0.1)); // 다리(주탑 꼭대기~상판 아래): 화면의 약 10%
+          var under = B < 8 ? 1 : 2; // 상판 아래 빈 줄 (나이아가라 공간)
+          this.B = B;
+          this.water = H - 1; // 강물 줄
+          this.D = H - 2 - under; // 차도(상판) 줄. 월드 좌표 y=0
+          this.top = H - 1 - B; // 주탑 꼭대기 줄
+          this.Hs = this.D * ASPECT; // 하늘 높이 (월드 단위)
+          var N = W * H;
+          this.LR = new Float32Array(N);
+          this.LG = new Float32Array(N);
+          this.LB = new Float32Array(N);
+          this.HW = (W + 1) >> 1; // 연기/섬광: 가로 2칸 x 세로 1줄 블록
+          var M = this.HW * H;
+          this.ZR = new Float32Array(M);
+          this.ZG = new Float32Array(M);
+          this.ZB = new Float32Array(M);
+          this.QR = new Float32Array(M);
+          this.QG = new Float32Array(M);
+          this.QB = new Float32Array(M);
+          this.RR = new Float32Array(W);
+          this.RG = new Float32Array(W);
+          this.RB = new Float32Array(W);
+          this.overlay = new Map();
+          this._dt = -1;
+          this.buildSky();
+          this.buildBridge();
+          this.buildStars(makeRng(seed));
+          this.led = [];
+          for (var k = 0; k < 64; k++) {
+            var c = hsv(k / 64, 0.42, 0.95);
+            this.led.push(rgbStyle(q4(c[0] * 255) & 0xf8, q4(c[1] * 255) & 0xf8, q4(c[2] * 255) & 0xf8));
+          }
+        }
+
+        Scene.prototype.buildSky = function () {
+          var top = [4, 6, 20],
+            hor = [22, 20, 46],
+            sky = [];
+          for (var r = 0; r < this.H; r++) {
+            if (r < this.D) {
+              var u = Math.pow(r / Math.max(1, this.D - 1), 1.6);
+              sky.push([top[0] + (hor[0] - top[0]) * u, top[1] + (hor[1] - top[1]) * u, top[2] + (hor[2] - top[2]) * u]);
+            } else if (r < this.water) sky.push([7, 8, 18]);
+            else sky.push([3, 9, 24]);
+          }
+          this.sky = sky;
+        };
+
+        // 주탑 두 개 + 주케이블 + 행어 + 차도로 된 현수교
+        Scene.prototype.buildBridge = function () {
+          var W = this.W,
+            H = this.H,
+            D = this.D,
+            top = this.top;
+          var bch = new Array(W * H).fill(null),
+            bk = new Int8Array(W * H);
+          function put(r, c, ch, kind) {
+            if (r >= 0 && r < H && c >= 0 && c < W) {
+              bch[r * W + c] = ch;
+              bk[r * W + c] = kind;
+            }
+          }
+          var xL = Math.round(W * 0.22),
+            xR = W - 1 - xL;
+          this.towers = [xL, xR];
+          var rTop = top + 1.05,
+            rLow = D - 0.12,
+            mid = (xL + xR) / 2,
+            half = (xR - xL) / 2;
+          function rowf(x) {
+            x = Math.min(Math.max(x, 0), W - 1);
+            if (x >= xL && x <= xR) {
+              var u = (x - mid) / half;
+              return rLow + (rTop - rLow) * u * u;
+            }
+            var v = x < xL ? x / xL : (W - 1 - x) / (W - 1 - xR);
+            return rLow + (rTop - rLow) * Math.pow(v, 1.8);
+          }
+          var c, r;
+          for (c = 0; c < W; c++) put(D, c, "=", DECK);
+          for (c = 0; c < W; c++) {
+            // 행어
+            if (Math.abs(c - xL) <= 1 || Math.abs(c - xR) <= 1 || (c - xL) % 3) continue;
+            for (r = (rowf(c) | 0) + 1; r < D; r++) put(r, c, "|", HANGER);
+          }
+          for (c = 0; c < W; c++) {
+            // 주케이블
+            var a = rowf(c - 0.5),
+              b = rowf(c + 0.5);
+            if (Math.abs(b - a) < 0.9) {
+              var m = rowf(c),
+                rr = m | 0,
+                f = m - rr;
+              put(rr, c, f < 0.25 ? "'" : f < 0.5 ? "-" : f < 0.75 ? "." : "_", CABLE);
+            } else {
+              for (r = Math.min(a, b) | 0; r <= (Math.max(a, b) | 0); r++) put(r, c, b < a ? "/" : "\\", CABLE);
+            }
+          }
+          [xL, xR].forEach(function (xt) {
+            // 주탑과 교각
+            put(top, xt - 1, "/", STEEL);
+            put(top, xt, "^", BEACON);
+            put(top, xt + 1, "\\", STEEL);
+            for (var r2 = top + 1; r2 < D; r2++) {
+              put(r2, xt - 1, "|", STEEL);
+              put(r2, xt + 1, "|", STEEL);
+              if ((r2 - top) % 2 === 1) put(r2, xt, "-", STEEL);
+              else bch[r2 * W + xt] = null;
+            }
+            put(D, xt - 1, "#", STEEL);
+            put(D, xt + 1, "#", STEEL);
+            for (r2 = D + 1; r2 < H; r2++) {
+              put(r2, xt - 1, "|", PIER);
+              put(r2, xt + 1, "|", PIER);
+            }
+          });
+          this.bch = bch;
+          this.bk = bk;
+        };
+
+        Scene.prototype.buildStars = function (rng) {
+          var W = this.W,
+            D = this.D,
+            stars = [],
+            n = Math.floor((W * D) / 45);
+          this.starAt = new Int32Array(W * this.H).fill(-1);
+          var tints = [
+            [1, 1, 1],
+            [0.8, 0.86, 1],
+            [1, 0.92, 0.78],
+          ];
+          for (var k = 0; k < n; k++) {
+            var r = Math.floor(Math.pow(rng.random(), 1.3) * D * 0.8),
+              c = rng.randrange(W);
+            if (r >= this.top || this.bch[r * W + c] !== null) continue;
+            var x = rng.random();
+            var ch = x < 0.74 ? "." : x < 0.9 ? "+" : x < 0.97 ? "'" : "*";
+            var s = {
+              i: r * W + c,
+              ch: ch,
+              tint: rng.choice(tints),
+              base: 0.35 + 0.65 * rng.random(),
+              spd: 0.5 + 2.5 * rng.random(),
+              ph: rng.random() * TAU,
+            };
+            this.starAt[s.i] = stars.length;
+            stars.push(s);
+          }
+          this.stars = stars;
+          this.starStyle = new Array(stars.length).fill(null);
+        };
+
+        Scene.prototype.decay = function (dt) {
+          if (dt !== this._dt) {
+            this._dt = dt;
+            this.kf = Math.pow(0.5, dt / 0.055); // 불꽃 꼬리 반감기
+            this.kz = Math.pow(0.5, dt / 2.0); // 연기(잔광) 반감기
+            this.kq = Math.pow(0.5, dt / 0.28); // 섬광 반감기
+            this.kr = Math.pow(0.5, dt / 0.12); // 물 반사 반감기
+          }
+          function mul(a, k) {
+            for (var i = 0; i < a.length; i++) a[i] *= k;
+          }
+          mul(this.LR, this.kf);
+          mul(this.LG, this.kf);
+          mul(this.LB, this.kf);
+          mul(this.ZR, this.kz);
+          mul(this.ZG, this.kz);
+          mul(this.ZB, this.kz);
+          mul(this.QR, this.kq);
+          mul(this.QG, this.kq);
+          mul(this.QB, this.kq);
+          mul(this.RR, this.kr);
+          mul(this.RG, this.kr);
+          mul(this.RB, this.kr);
+        };
+
+        // 한 프레임 동안 움직인 선분을 따라 빛을 쌓는다 (머리가 가장 밝다)
+        Scene.prototype.line = function (x0, y0, x1, y1, c, b, hz) {
+          var W = this.W,
+            H = this.H,
+            r1 = this.D - y1 * INV_A;
+          if (x1 < 0 || x1 >= W || r1 < 0 || r1 >= H) return;
+          var cr = c[0],
+            cg = c[1],
+            cb = c[2],
+            LR = this.LR,
+            LG = this.LG,
+            LB = this.LB;
+          var r0 = this.D - y0 * INV_A,
+            dc = x1 - x0,
+            dr = r1 - r0;
+          var adc = dc < 0 ? -dc : dc,
+            adr = dr < 0 ? -dr : dr;
+          var n = (adc > adr ? adc : adr) | 0,
+            i,
+            w;
+          if (n > 1) {
+            if (n > 10) n = 10;
+            var inv = 1 / n;
+            for (var k = 1; k < n; k++) {
+              var f = k * inv,
+                cc = x0 + dc * f,
+                rr = r0 + dr * f;
+              if (cc >= 0 && cc < W && rr >= 0 && rr < H) {
+                w = b * (0.1 + 0.55 * f * f);
+                i = (rr | 0) * W + (cc | 0);
+                LR[i] += cr * w;
+                LG[i] += cg * w;
+                LB[i] += cb * w;
+              }
+            }
+          }
+          var ri = r1 | 0,
+            ci = x1 | 0;
+          i = ri * W + ci;
+          LR[i] += cr * b;
+          LG[i] += cg * b;
+          LB[i] += cb * b;
+          if (hz) {
+            var j = ri * this.HW + (ci >> 1),
+              h = b * hz;
+            this.ZR[j] += cr * h;
+            this.ZG[j] += cg * h;
+            this.ZB[j] += cb * h;
+          }
+          if (ri < this.D) {
+            var h2 = b * 0.03;
+            this.RR[ci] += cr * h2;
+            this.RG[ci] += cg * h2;
+            this.RB[ci] += cb * h2;
+          }
+        };
+
+        Scene.prototype.mark = function (x, y, ch, c) {
+          var r = this.D - y * INV_A;
+          if (x >= 0 && x < this.W && r >= 0 && r < this.H) this.overlay.set((r | 0) * this.W + (x | 0), [ch, c]);
+        };
+
+        // 터진 자리 주변의 하늘을 둥글게 밝힌다 (블록 하나 = 가로 2 x 세로 2 단위)
+        Scene.prototype.glowBlob = function (x, y, R, c, amt) {
+          var HW = this.HW,
+            HH = this.H,
+            cx = x / 2,
+            cy = this.D - y * INV_A;
+          var rb = Math.max(0.8, R / 2),
+            inv = 1 / (rb * rb);
+          var by0 = Math.max(0, (cy - rb) | 0),
+            by1 = Math.min(HH, ((cy + rb) | 0) + 1);
+          var bx0 = Math.max(0, (cx - rb) | 0),
+            bx1 = Math.min(HW, ((cx + rb) | 0) + 1);
+          for (var by = by0; by < by1; by++) {
+            var dy = (by + 0.5 - cy) * (by + 0.5 - cy);
+            for (var bx = bx0; bx < bx1; bx++) {
+              var d2 = ((bx + 0.5 - cx) * (bx + 0.5 - cx) + dy) * inv;
+              if (d2 < 1) {
+                var w = amt * (1 - d2) * (1 - d2),
+                  j = by * HW + bx;
+                this.QR[j] += c[0] * w;
+                this.QG[j] += c[1] * w;
+                this.QB[j] += c[2] * w;
+              }
+            }
+          }
+        };
+
+        // ------------------------------------------------------------------
+        // 불꽃 모양 (s.R은 기준 길이 U에 대한 반지름 비율, s.c/s.c2는 색)
+        // ------------------------------------------------------------------
+        function patPeony(sh, x, y, s, trail) {
+          // 모란. trail이면 꼬리 달린 국화
+          var rnd = sh.rng.random,
+            R = s.R * sh.U(),
+            n = sh.count(s.n != null ? s.n : 100);
+          var c = s.c,
+            c2 = s.c2,
+            life = s.life != null ? s.life : 1.8,
+            drag = 2.4,
+            v0 = R * drag;
+          var spk = trail ? sh.sparks(null, 0.2, 0.45, 0.4, 4.0, 0.4, 2.5) : null;
+          var tc = s.tc != null ? s.tc : 0.5;
+          sphereDirs(n, rnd).forEach(function (d) {
+            var k = v0 * (0.95 + 0.1 * rnd()),
+              L = life * (0.85 + 0.3 * rnd());
+            var p = sh.star(x, y, d[0] * k, d[1] * k, L, c, { drag: drag, grav: 0.9, emit: trail ? 20 : 0, spark: spk });
+            if (s.change && c2) {
+              p.c2 = c2;
+              p.tchange = L * tc;
+            }
+          });
+          sh.bloom(x, y, R, c);
+        }
+        function patChrys(sh, x, y, s) {
+          patPeony(sh, x, y, s, true);
+        }
+        function patChange(sh, x, y, s) {
+          // 변색 국화
+          patPeony(sh, x, y, Object.assign({}, s, { change: true, tc: 0.45 }), sh.rng.random() < 0.5);
+        }
+        function patPistil(sh, x, y, s) {
+          // 꽃술 국화
+          patPeony(sh, x, y, s, true);
+          patPeony(
+            sh,
+            x,
+            y,
+            Object.assign({}, s, { R: s.R * 0.42, n: (s.n != null ? s.n : 100) * 0.45, c: s.c2 || s.c, life: 1.5, change: false }),
+            false
+          );
+        }
+        function patRing(sh, x, y, s, dbl, tilt) {
+          var rnd = sh.rng.random,
+            R = s.R * sh.U(),
+            n = sh.count(s.n != null ? s.n : 52);
+          if (tilt == null) tilt = rnd() * 1.15;
+          var rt = rnd() * TAU,
+            ct = Math.cos(tilt),
+            drag = 2.6;
+          var layers = [[1.0, s.c]];
+          if (dbl) layers.push([0.58, s.c2 || s.c]);
+          layers.forEach(function (L) {
+            var v0 = R * L[0] * drag,
+              m = Math.max(12, Math.floor(n * L[0]));
+            for (var i = 0; i < m; i++) {
+              var a = (TAU * i) / m,
+                p = rot(Math.cos(a), Math.sin(a) * ct, rt);
+              sh.star(x, y, p[0] * v0, p[1] * v0, 1.7 * (0.95 + 0.1 * rnd()), L[1], { drag: drag, grav: 0.5 });
+            }
+          });
+          sh.bloom(x, y, R, s.c);
+        }
+        function patRing2(sh, x, y, s) {
+          patRing(sh, x, y, s, true);
+        }
+        function patPlanet(sh, x, y, s) {
+          // 토성
+          patPeony(sh, x, y, Object.assign({}, s, { R: s.R * 0.42, n: (s.n != null ? s.n : 100) * 0.5, c: s.c2 || WHITE }), false);
+          patRing(sh, x, y, Object.assign({}, s, { n: 72 }), false, 1.2 + 0.15 * sh.rng.random());
+        }
+        function patCrossette(sh, x, y, s) {
+          // 크로셋: 넷으로 갈라진다
+          var rnd = sh.rng.random,
+            R = s.R * sh.U(),
+            n = 10 + Math.floor(rnd() * 3);
+          var c = s.c,
+            c2 = s.c2 || c,
+            off = rnd() * TAU,
+            drag = 2.2;
+          var spk = sh.sparks(null, 0.2, 0.4, 0.4, 4.0, 0.4, 2.0);
+          function split(sh2, p) {
+            var base = Math.atan2(p.vy, p.vx),
+              sp = R * 0.55 * 2.6;
+            for (var k = 0; k < 4; k++) {
+              var a = base + Math.PI / 4 + (k * Math.PI) / 2;
+              sh2.star(p.x, p.y, Math.cos(a) * sp, Math.sin(a) * sp, 0.9 + 0.2 * rnd(), c2, { drag: 2.6, grav: 0.8, emit: 24, spark: spk });
+            }
+            sh2.sc.glowBlob(p.x, p.y, R * 0.25, c2, 0.15);
+          }
+          for (var i = 0; i < n; i++) {
+            var a = off + (TAU * i) / n,
+              v0 = R * 0.55 * drag;
+            sh.star(x, y, Math.cos(a) * v0, Math.sin(a) * v0, 0.62 + 0.08 * rnd(), c, {
+              drag: drag,
+              grav: 0.6,
+              emit: 26,
+              spark: spk,
+              fade: 0,
+              onDeath: split,
+            });
+          }
+          sh.bloom(x, y, R * 0.6, c);
+        }
+        function patWillow(sh, x, y, s) {
+          // 버드나무
+          var rnd = sh.rng.random,
+            R = s.R * sh.U(),
+            n = sh.count(s.n != null ? s.n : 70),
+            drag = 1.7,
+            v0 = R * drag;
+          var spk = sh.sparks(WILLOW_DIM, 0.9, 1.8, 0.26, 6.0, 0.22, 0.8, 0.1, 0.0);
+          sphereDirs(n, rnd).forEach(function (d) {
+            var k = v0 * (0.92 + 0.16 * rnd());
+            sh.star(x, y, d[0] * k, d[1] * k, 3.8 * (0.85 + 0.3 * rnd()), WILLOW, {
+              bright: 0.8,
+              drag: drag,
+              grav: 1.15,
+              emit: 24,
+              spark: spk,
+              fade: 0.5,
+              hz: 0.008,
+            });
+          });
+          sh.bloom(x, y, R, WILLOW, 0.8);
+        }
+        function patKamuro(sh, x, y, s) {
+          // 카무로(금관)
+          var rnd = sh.rng.random,
+            R = s.R * sh.U(),
+            n = sh.count(s.n != null ? s.n : 120),
+            drag = 1.9,
+            v0 = R * drag;
+          var spk = sh.sparks(KAMURO_DIM, 0.7, 1.4, 0.24, 5.5, 0.3, 1.0, 0.35, 0.0);
+          sphereDirs(n, rnd).forEach(function (d) {
+            var k = v0 * (0.93 + 0.14 * rnd());
+            sh.star(x, y, d[0] * k, d[1] * k, 3.4 * (0.85 + 0.3 * rnd()), KAMURO, {
+              bright: 1.0,
+              drag: drag,
+              grav: 1.0,
+              emit: 11,
+              spark: spk,
+              flicker: 0.22,
+              fade: 0.5,
+            });
+          });
+          sh.bloom(x, y, R, KAMURO, 1.1);
+        }
+        function patPalm(sh, x, y, s) {
+          // 야자수
+          var rnd = sh.rng.random,
+            R = s.R * sh.U(),
+            n = 7 + Math.floor(rnd() * 3);
+          var c = s.c || PALETTE.gold,
+            drag = 1.5,
+            v0 = R * drag,
+            off = rnd() * TAU;
+          var spk = sh.sparks(TAIL, 0.4, 0.9, 0.3, 3.5, 0.5, 1.6, 0.1, 0.05);
+          for (var i = 0; i < n; i++) {
+            var a = off + (TAU * i) / n,
+              k = v0 * (0.9 + 0.2 * rnd());
+            sh.star(x, y, Math.cos(a) * k, Math.sin(a) * k + R * 0.35, 2.3 * (0.9 + 0.2 * rnd()), c, {
+              drag: drag,
+              grav: 1.1,
+              emit: 45,
+              spark: spk,
+              fade: 0.4,
+            });
+          }
+          sh.bloom(x, y, R, c, 0.9);
+        }
+        function pop(sh, x, y, R, colors) {
+          // 작은 꽃 하나가 톡 터진다
+          var rnd = sh.rng.random,
+            c = colors[Math.floor(rnd() * colors.length)],
+            sp = R * 0.2 * 3.2,
+            off = rnd() * TAU;
+          for (var k = 0; k < 9; k++) {
+            var a = off + (TAU * k) / 9,
+              q = sp * (0.7 + 0.6 * rnd());
+            sh.star(x, y, Math.cos(a) * q, Math.sin(a) * q, 0.3 + 0.3 * rnd(), c, {
+              bright: 1.25,
+              drag: 3.2,
+              grav: 0.6,
+              flicker: 0.15,
+              fade: 0.5,
+              hz: 0.01,
+            });
+          }
+          sh.sc.glowBlob(x, y, R * 0.22, c, 0.18);
+        }
+        function patSenrin(sh, x, y, s) {
+          // 천륜: 씨앗들이 작은 꽃으로 한꺼번에
+          var rnd = sh.rng.random,
+            R = s.R * sh.U(),
+            n = sh.count(s.n != null ? s.n : 22);
+          var colors = [s.c, s.c2 || WHITE, PALETTE.gold],
+            drag = 2.0,
+            v0 = R * drag;
+          var spk = sh.sparks(TAIL, 0.15, 0.3, 0.3, 4.0, 0.4, 1.5);
+          function burstPod(sh2, p) {
+            pop(sh2, p.x, p.y, R, colors);
+          }
+          sphereDirs(n, rnd).forEach(function (d) {
+            var k = v0 * (0.8 + 0.4 * rnd());
+            sh.star(x, y, d[0] * k, d[1] * k, 0.45 + 0.4 * rnd(), TAIL, {
+              bright: 0.3,
+              drag: drag,
+              grav: 0.6,
+              emit: 14,
+              spark: spk,
+              fade: 0,
+              onDeath: burstPod,
+            });
+          });
+          sh.bloom(x, y, R * 0.5, TAIL, 0.6);
+        }
+        function patStrobe(sh, x, y, s) {
+          // 스트로브: 제각각 깜빡인다
+          var rnd = sh.rng.random,
+            R = s.R * sh.U(),
+            n = sh.count(s.n != null ? s.n : 80);
+          var c = rnd() < 0.6 ? WHITE : s.c,
+            drag = 2.0,
+            v0 = R * drag;
+          sphereDirs(n, rnd).forEach(function (d) {
+            var k = v0 * (0.9 + 0.2 * rnd());
+            var p = sh.star(x, y, d[0] * k, d[1] * k, 2.8 * (0.85 + 0.3 * rnd()), c, { bright: 1.3, drag: drag, grav: 0.6, fade: 0.25 });
+            p.strobe = 6 + 4 * rnd();
+            p.phase = rnd();
+          });
+          sh.bloom(x, y, R, c, 0.8);
+        }
+        function patCrackle(sh, x, y, s) {
+          // 크래클: 꺼지는 순간 타닥타닥
+          var rnd = sh.rng.random,
+            R = s.R * sh.U(),
+            n = sh.count(s.n != null ? s.n : 80);
+          var c = s.c || PALETTE.gold,
+            drag = 2.2,
+            v0 = R * drag;
+          var spk = sh.sparks(TAIL, 0.15, 0.35, 0.35, 4.0, 0.4, 2.0);
+          function crack(sh2, p) {
+            for (var k = 0; k < 3; k++) {
+              var a = rnd() * TAU,
+                q = 6 + 8 * rnd();
+              sh2.star(p.x, p.y, Math.cos(a) * q, Math.sin(a) * q, 0.1 + 0.15 * rnd(), WHITE, {
+                bright: 1.6,
+                drag: 5.0,
+                grav: 0.3,
+                fade: 0.6,
+                hz: 0,
+              });
+            }
+          }
+          sphereDirs(n, rnd).forEach(function (d) {
+            var k = v0 * (0.9 + 0.2 * rnd());
+            sh.star(x, y, d[0] * k, d[1] * k, 1.1 + 0.5 * rnd(), c, {
+              bright: 0.9,
+              drag: drag,
+              grav: 0.8,
+              emit: 10,
+              spark: spk,
+              fade: 0.2,
+              onDeath: crack,
+            });
+          });
+          sh.bloom(x, y, R, c, 0.8);
+        }
+        function shape(sh, x, y, s, pts, c) {
+          // 점 목록 모양 그대로 퍼진다
+          var rnd = sh.rng.random,
+            R = s.R * sh.U(),
+            drag = 2.8,
+            v0 = R * drag,
+            r = (rnd() - 0.5) * 0.5;
+          pts.forEach(function (pt) {
+            var q = rot(pt[0], pt[1], r);
+            sh.star(x, y, q[0] * v0, q[1] * v0, 2.1 * (0.95 + 0.1 * rnd()), c, { bright: 1.05, drag: drag, grav: 0.25, fade: 0.3 });
+          });
+          sh.bloom(x, y, R, c, 0.8);
+        }
+        function patHeart(sh, x, y, s) {
+          var n = Math.max(48, sh.count(s.n != null ? s.n : 90)),
+            pts = [];
+          for (var i = 0; i < n; i++) {
+            var a = (TAU * i) / n,
+              hx = 16 * Math.pow(Math.sin(a), 3);
+            var hy = 13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a);
+            pts.push([hx / 16, (hy + 2.5) / 14.5]);
+          }
+          shape(sh, x, y, s, pts, s.c);
+        }
+        function patSmiley(sh, x, y, s) {
+          var pts = [],
+            m = Math.max(36, sh.count(52)),
+            i,
+            a;
+          for (i = 0; i < m; i++) {
+            a = (TAU * i) / m;
+            pts.push([Math.cos(a), Math.sin(a)]);
+          }
+          [-0.36, 0.36].forEach(function (ex) {
+            pts.push([ex, 0.32]);
+            for (var k = 0; k < 5; k++) {
+              var b = (TAU * k) / 5;
+              pts.push([ex + 0.09 * Math.cos(b), 0.32 + 0.09 * Math.sin(b)]);
+            }
+          });
+          for (i = 0; i < 15; i++) {
+            a = ((205 + (130 * i) / 14) * Math.PI) / 180;
+            pts.push([0.58 * Math.cos(a), 0.58 * Math.sin(a) - 0.02]);
+          }
+          shape(sh, x, y, s, pts, s.c);
+        }
+        function patStar(sh, x, y, s) {
+          var verts = [],
+            pts = [],
+            k;
+          for (k = 0; k < 10; k++) {
+            var a = Math.PI / 2 + (k * Math.PI) / 5,
+              r = k % 2 === 0 ? 1 : 0.42;
+            verts.push([r * Math.cos(a), r * Math.sin(a)]);
+          }
+          var per = Math.max(6, sh.count(8));
+          for (k = 0; k < 10; k++) {
+            var A = verts[k],
+              B = verts[(k + 1) % 10];
+            for (var j = 0; j < per; j++) {
+              var f = j / per;
+              pts.push([A[0] + (B[0] - A[0]) * f, A[1] + (B[1] - A[1]) * f]);
+            }
+          }
+          shape(sh, x, y, s, pts, s.c);
+        }
+        function patSalute(sh, x, y, s) {
+          // 축포: 하얀 섬광, 짧고 강하게
+          var rnd = sh.rng.random,
+            R = s.R * sh.U(),
+            drag = 5.0,
+            v0 = R * drag;
+          sh.flashAdd(WHITE, 0.6);
+          sh.sc.glowBlob(x, y, R * 1.8, WHITE, 0.9);
+          sphereDirs(40, rnd).forEach(function (d) {
+            var k = v0 * (0.8 + 0.4 * rnd());
+            sh.star(x, y, d[0] * k, d[1] * k, 0.16 + 0.14 * rnd(), WHITE, { bright: 2.0, drag: drag, grav: 0.2, fade: 0.6, hz: 0.01 });
+          });
+        }
+
+        var PATTERNS = {
+          peony: function (sh, x, y, s) {
+            patPeony(sh, x, y, s, false);
+          },
+          chrys: patChrys,
+          change: patChange,
+          pistil: patPistil,
+          ring: function (sh, x, y, s) {
+            patRing(sh, x, y, s, false);
+          },
+          ring2: patRing2,
+          planet: patPlanet,
+          crossette: patCrossette,
+          willow: patWillow,
+          kamuro: patKamuro,
+          palm: patPalm,
+          senrin: patSenrin,
+          strobe: patStrobe,
+          crackle: patCrackle,
+          heart: patHeart,
+          smiley: patSmiley,
+          star: patStar,
+          salute: patSalute,
+        };
+        function burst(sh, x, y, spec) {
+          PATTERNS[spec.kind](sh, x, y, spec);
+        }
+
+        // ------------------------------------------------------------------
+        // 지속형 장치: 나이아가라(다리에서 쏟아지는 불꽃 폭포), 주탑 분수
+        // ------------------------------------------------------------------
+        function Niagara(sh, dur) {
+          this.end = sh.t + dur;
+          this.acc = 0;
+        }
+        Niagara.prototype.update = function (sh, dt) {
+          if (sh.t > this.end) return false;
+          var xL = sh.sc.towers[0],
+            xR = sh.sc.towers[1],
+            width = Math.max(4, xR - xL - 2);
+          var rnd = sh.rng.random,
+            df = sh.df(2.0),
+            y0 = -ASPECT * 1.02;
+          this.acc += width * 1.8 * dt * sh.emitScale;
+          while (this.acc >= 1) {
+            this.acc -= 1;
+            var p = new Particle(
+              xL + 1.5 + rnd() * width,
+              y0,
+              (rnd() - 0.5) * 1.5,
+              -rnd() * 3,
+              0.45 + 0.3 * rnd(),
+              rnd() < 0.45 ? WHITE : KAMURO,
+              0.6,
+              df,
+              0.9
+            );
+            p.flicker = 0.35;
+            p.hz = 0.01;
+            p.fade = 0.3;
+            sh.spawn.push(p);
+          }
+          return true;
+        };
+        function Gerb(sh, tower, dur) {
+          this.tower = tower;
+          this.end = sh.t + dur;
+          this.acc = 0;
+        }
+        Gerb.prototype.update = function (sh, dt) {
+          if (sh.t > this.end) return false;
+          var sc = sh.sc,
+            x = sc.towers[this.tower],
+            y0 = (sc.D - sc.top + 0.6) * ASPECT;
+          var rnd = sh.rng.random,
+            df = sh.df(1.0);
+          var c = (sh.t * 0.5) % 1 < 0.5 ? PALETTE.gold : PALETTE.silver;
+          this.acc += 40 * dt * sh.emitScale;
+          while (this.acc >= 1) {
+            this.acc -= 1;
+            var a = ((90 + (rnd() - 0.5) * 32) * Math.PI) / 180,
+              v = 30 + 14 * rnd();
+            var p = new Particle(x + (rnd() - 0.5), y0, Math.cos(a) * v, Math.sin(a) * v, 0.8 + 0.6 * rnd(), c, 0.6, df, 1.0);
+            p.flicker = 0.2;
+            p.hz = 0.008;
+            p.fade = 0.5;
+            sh.spawn.push(p);
+          }
+          return true;
+        };
+
+        // ------------------------------------------------------------------
+        // 공연 진행
+        // ------------------------------------------------------------------
+        function Show(sc, dt, seed) {
+          this.sc = sc;
+          this.dt = dt;
+          this.rng = makeRng(seed);
+          this.t = 0;
+          this.parts = [];
+          this.spawn = [];
+          this.emitters = [];
+          this.timers = [];
+          this.F = [0, 0, 0]; // 하늘 전체를 밝히는 섬광
+          this._df = new Map();
+          var prog = buildProgram(this.rng);
+          this.cues = prog.cues;
+          this.end = prog.end;
+          this.ci = 0;
+          this.emitScale = 1;
+          this.done = false;
+        }
+        // 보통 불꽃 크기의 기준 길이 (하늘 높이와 화면 너비 중 작은 쪽)
+        Show.prototype.U = function () {
+          return Math.min(this.sc.Hs, 0.55 * this.sc.W);
+        };
+        Show.prototype.count = function (n) {
+          var ns = Math.max(0.4, Math.min(1.3, this.U() / 84));
+          return Math.max(4, Math.floor(n * ns));
+        };
+        Show.prototype.df = function (drag) {
+          var f = this._df.get(drag);
+          if (f === undefined) {
+            f = Math.exp(-drag * this.dt);
+            this._df.set(drag, f);
+          }
+          return f;
+        };
+        Show.prototype.after = function (delay, fn) {
+          this.timers.push([this.t + delay, fn]);
+        };
+        Show.prototype.flashAdd = function (c, a) {
+          for (var k = 0; k < 3; k++) this.F[k] = Math.min(1.6, this.F[k] + c[k] * a);
+        };
+        Show.prototype.sparks = function (c, l0, l1, bright, drag, grav, jit, flick, inherit) {
+          return [c, l0, l1, bright, this.df(drag), grav, jit, flick || 0, inherit == null ? 0.15 : inherit];
+        };
+        Show.prototype.star = function (x, y, vx, vy, life, c, o) {
+          o = o || {};
+          var p = new Particle(
+            x,
+            y,
+            vx,
+            vy,
+            life,
+            c,
+            o.bright != null ? o.bright : 1,
+            this.df(o.drag != null ? o.drag : 2.2),
+            o.grav != null ? o.grav : 1
+          );
+          p.emit = o.emit || 0;
+          p.spark = o.spark || null;
+          p.flicker = o.flicker || 0;
+          p.strobe = o.strobe || 0;
+          p.onDeath = o.onDeath || null;
+          p.hz = o.hz != null ? o.hz : 0.006;
+          p.fade = o.fade != null ? o.fade : 0.35;
+          this.spawn.push(p);
+          return p;
+        };
+        Show.prototype.bloom = function (x, y, R, c, power) {
+          // 터지는 순간의 섬광
+          if (power == null) power = 1;
+          this.flashAdd(c, (0.15 * power * R) / (0.3 * this.U()));
+          this.sc.glowBlob(x, y, R * 1.3, c, 0.5 * power);
+          var core = new Particle(x, y, 0, 0, 0.09, WHITE, 2.6, 1, 0);
+          core.fade = 0.5;
+          core.hz = 0;
+          this.spawn.push(core);
+        };
+        // 포탄을 쏘아 올린다. T초 뒤 (x1, y1)에서 정점에 닿아 터진다
+        Show.prototype.launch = function (x0, x1, y1, T, onBurst, tail, big) {
+          if (tail == null) tail = 1;
+          var h = Math.max(4, y1),
+            vx = (x1 - x0) / T - WIND,
+            vy = (2 * h) / T,
+            grav = (2 * h) / (T * T) / G;
+          var p = new Particle(x0, 0.3, vx, vy, T, [1.0, 0.86, 0.62], 0.9, 1.0, grav);
+          p.fade = 0;
+          p.glyph = "|";
+          p.hz = 0.004;
+          if (big) {
+            p.spark = this.sparks([1.0, 0.74, 0.4], 0.6, 1.4, 0.3, 2.6, 0.45, 2.2, 0.3, 0.0);
+            p.emit = 60;
+          } else {
+            p.spark = this.sparks(TAIL, 0.22, 0.55, 0.24, 3.2, 0.5, 1.6, 0.12, 0.0);
+            p.emit = 30 * tail;
+          }
+          p.onDeath = onBurst;
+          this.spawn.push(p);
+          this.sc.glowBlob(x0, 0.5, 5, TAIL, 0.25);
+          return p;
+        };
+        Show.prototype.comet = function (x0, vx, vy, c, crackle) {
+          var rnd = this.rng.random;
+          var spk = this.sparks(rnd() < 0.5 ? TAIL : null, 0.25, 0.6, 0.45, 3.5, 0.4, 2.0, 0.1, 0.05);
+          var p = this.star(x0, 0.4, vx, vy, 1.7, c, { drag: 0.35, grav: 1.0, emit: 45, spark: spk, fade: 0.3 });
+          if (crackle)
+            p.onDeath = function (sh, q) {
+              pop(sh, q.x, q.y, sh.U() * 0.2, [WHITE, PALETTE.gold]);
+            };
+        };
+
+        // -- 연출 신호(cue): x, y는 화면 너비, 하늘 높이에 대한 비율 --
+        Show.prototype.cue_shell = function (o) {
+          var sc = this.sc,
+            spec = Object.assign({}, o, { R: o.R != null ? o.R : 0.3, c: col(o.c, this.rng), c2: col(o.c2, this.rng) });
+          var x1 = o.x * sc.W,
+            y1 = o.y * sc.Hs,
+            x0 = x1 + (this.rng.random() - 0.5) * 0.03 * sc.W;
+          var T = o.T != null ? o.T : 0.85 + 1.35 * o.y;
+          this.launch(
+            x0,
+            x1,
+            y1,
+            T,
+            function (sh, p) {
+              burst(sh, p.x, p.y, spec);
+            },
+            spec.R >= 0.2 ? 1.0 : 0.6
+          );
+        };
+        Show.prototype.cue_burst = function (o) {
+          var spec = Object.assign({}, o, { R: o.R != null ? o.R : 0.3, c: col(o.c, this.rng), c2: col(o.c2, this.rng) });
+          burst(this, o.x * this.sc.W, o.y * this.sc.Hs, spec);
+        };
+        Show.prototype.cue_fan = function (o) {
+          var sc = this.sc,
+            n = o.n || 5,
+            spread = o.spread != null ? o.spread : 46,
+            angle = o.angle != null ? o.angle : 90;
+          var c = col(o.c, this.rng),
+            x0 = o.x * sc.W;
+          var v = Math.sqrt(2 * G * (o.speed != null ? o.speed : 0.55) * sc.Hs) * 1.35;
+          for (var k = 0; k < n; k++) {
+            var a = ((angle - spread / 2 + (spread * k) / Math.max(1, n - 1)) * Math.PI) / 180;
+            this.comet(x0, Math.cos(a) * v, Math.sin(a) * v, c, !!o.crackle);
+          }
+          sc.glowBlob(x0, 0.5, 6, PALETTE.gold, 0.4);
+        };
+        Show.prototype.cue_mine = function (o) {
+          var sc = this.sc,
+            rnd = this.rng.random,
+            c = col(o.c, this.rng),
+            x0 = o.x * sc.W;
+          var v = Math.sqrt(2 * G * 0.4 * sc.Hs) * 1.3,
+            spk = this.sparks(null, 0.2, 0.45, 0.4, 4.0, 0.4, 2.0);
+          for (var k = 0, n = this.count(o.n || 26); k < n; k++) {
+            var a = ((90 + (rnd() - 0.5) * 56) * Math.PI) / 180,
+              q = v * (0.55 + 0.45 * rnd());
+            this.star(x0, 0.4, Math.cos(a) * q, Math.sin(a) * q, 1.3 + 0.5 * rnd(), c, { drag: 1.1, grav: 1.0, emit: 18, spark: spk, fade: 0.35 });
+          }
+          sc.glowBlob(x0, 1, 10, c, 0.5);
+          this.flashAdd(c, 0.08);
+        };
+        Show.prototype.cue_niagara = function (o) {
+          this.emitters.push(new Niagara(this, o.dur));
+        };
+        Show.prototype.cue_gerbs = function (o) {
+          this.emitters.push(new Gerb(this, 0, o.dur));
+          this.emitters.push(new Gerb(this, 1, o.dur));
+        };
+        Show.prototype.cue_opening = function () {
+          var sc = this.sc,
+            x0 = sc.W * 0.5;
+          var p = this.launch(
+            x0,
+            x0,
+            sc.Hs * 0.56,
+            3.0,
+            function (sh, q) {
+              sh.grandBurst(q.x, q.y);
+            },
+            1,
+            true
+          );
+          p.bright = 1.3;
+        };
+
+        // 오프닝: 하늘을 가득 채우는 3층 대형 포탄 + 뒤이어 반짝이는 천륜
+        Show.prototype.grandBurst = function (x, y) {
+          var self = this,
+            sc = this.sc,
+            rnd = this.rng.random;
+          var Rb = Math.max(0.46 * sc.W, 0.66 * sc.Hs);
+          this.flashAdd(KAMURO, 1.1);
+          sc.glowBlob(x, y, Rb * 1.05, KAMURO, 1.6);
+          var core = new Particle(x, y, 0, 0, 0.15, WHITE, 4.0, 1, 0);
+          core.hz = 0;
+          this.spawn.push(core);
+          // 1층: 금빛 카무로 -- 하늘을 덮고 오래 늘어지며 잔상을 남긴다
+          var spk = this.sparks(KAMURO_DIM, 0.9, 2.0, 0.22, 5.0, 0.2, 1.0, 0.3, 0.0);
+          sphereDirs(this.count(300), rnd).forEach(function (d) {
+            var k = Rb * 1.6 * (0.94 + 0.12 * rnd());
+            self.star(x, y, d[0] * k, d[1] * k, 5.2 * (0.88 + 0.24 * rnd()), KAMURO, {
+              bright: 1.1,
+              drag: 1.6,
+              grav: 0.8,
+              emit: 6.5,
+              spark: spk,
+              flicker: 0.18,
+              fade: 0.55,
+              hz: 0.01,
+            });
+          });
+          // 2층: 진홍에서 금색으로 바뀌는 국화
+          var spk2 = this.sparks(null, 0.25, 0.5, 0.4, 4.0, 0.4, 2.0),
+            R2 = Rb * 0.64;
+          sphereDirs(this.count(160), rnd).forEach(function (d) {
+            var k = R2 * 2.0 * (0.95 + 0.1 * rnd()),
+              L = 2.7 * (0.9 + 0.2 * rnd());
+            var p = self.star(x, y, d[0] * k, d[1] * k, L, PALETTE.crimson, { bright: 1.1, drag: 2.0, grav: 0.8, emit: 8, spark: spk2 });
+            p.c2 = PALETTE.gold;
+            p.tchange = L * 0.45;
+          });
+          // 3층: 청록 꽃술이 흰색으로
+          var R3 = Rb * 0.32;
+          sphereDirs(this.count(100), rnd).forEach(function (d) {
+            var k = R3 * 2.3 * (0.95 + 0.1 * rnd()),
+              L = 2.2 * (0.9 + 0.2 * rnd());
+            var p = self.star(x, y, d[0] * k, d[1] * k, L, PALETTE.cyan, { bright: 1.1, drag: 2.3, grav: 0.7 });
+            p.c2 = WHITE;
+            p.tchange = L * 0.5;
+          });
+          // 1.2~2.6초 뒤: 하늘 곳곳에서 작은 꽃이 반짝인다
+          var colors = [WHITE, PALETTE.gold, PALETTE.silver, PALETTE.pink, PALETTE.cyan];
+          for (var i = 0, n = this.count(36); i < n; i++) {
+            var ang = rnd() * TAU,
+              rad = Rb * (0.25 + 0.65 * Math.sqrt(rnd()));
+            (function (px, py) {
+              self.after(1.2 + 1.4 * rnd(), function () {
+                pop(self, px, py, Rb * 0.32, colors);
+              });
+            })(x + Math.cos(ang) * rad, y + Math.sin(ang) * rad * 0.8 - Rb * 0.1);
+          }
+        };
+
+        // -- 한 프레임 진행 --
+        Show.prototype.step = function () {
+          var dt = this.dt,
+            sc = this.sc,
+            t = this.t,
+            cues = this.cues;
+          while (this.ci < cues.length && cues[this.ci][0] <= t) {
+            var cue = cues[this.ci++];
+            this["cue_" + cue[1]](cue[2]);
+          }
+          if (this.timers.length) {
+            var due = [];
+            this.timers = this.timers.filter(function (tm) {
+              if (tm[0] <= t) {
+                due.push(tm[1]);
+                return false;
+              }
+              return true;
+            });
+            due.forEach(function (fn) {
+              fn();
+            });
+          }
+          if (this.emitters.length) {
+            var self = this;
+            this.emitters = this.emitters.filter(function (e) {
+              return e.update(self, dt);
+            });
+          }
+          if (this.spawn.length) {
+            for (var s = 0; s < this.spawn.length; s++) this.parts.push(this.spawn[s]);
+            this.spawn = [];
+          }
+          sc.decay(dt);
+          sc.overlay.clear();
+
+          var n = this.parts.length,
+            es;
+          if (n < SOFT_CAP) es = 1;
+          else if (n > HARD_CAP) es = 0;
+          else es = ((SOFT_CAP / n) * (HARD_CAP - n)) / (HARD_CAP - SOFT_CAP);
+          this.emitScale = es;
+
+          var rnd = this.rng.random,
+            gdt = G * dt,
+            wdt = WIND * dt;
+          var alive = [],
+            dead = [],
+            parts = this.parts;
+          for (var pi = 0; pi < parts.length; pi++) {
+            var p = parts[pi];
+            p.age += dt;
+            if (p.age >= p.life) {
+              if (p.onDeath) dead.push(p);
+              continue;
+            }
+            var ox = p.x,
+              oy = p.y,
+              f = p.dragf;
+            p.vx *= f;
+            p.vy = (p.vy - gdt * p.grav) * f;
+            p.x += p.vx * dt + wdt;
+            p.y += p.vy * dt;
+            var u = p.age / p.life,
+              b = p.bright;
+            if (u > 1 - p.fade) b *= (1 - u) / p.fade;
+            if (p.flicker) {
+              if (rnd() < p.flicker) b *= 1.7;
+              else b *= 0.35 + 0.4 * rnd();
+            }
+            if (p.strobe && (p.age * p.strobe + p.phase) % 1 > 0.32) b = 0;
+            var c = p.age >= p.tchange ? p.c2 : p.c;
+            if (b > 0.01) {
+              sc.line(ox, oy, p.x, p.y, c, b, p.hz);
+              if (p.glyph !== null) sc.mark(p.x, p.y, p.glyph, c);
+            }
+            if (p.emit && es > 0) {
+              p.acc += p.emit * dt * es;
+              if (p.acc >= 1) {
+                var sp = p.spark,
+                  scol = sp[0] || c,
+                  dx = p.x - ox,
+                  dy = p.y - oy;
+                while (p.acc >= 1) {
+                  p.acc -= 1;
+                  var k = rnd();
+                  var q = new Particle(
+                    ox + dx * k,
+                    oy + dy * k,
+                    p.vx * sp[8] + (rnd() - 0.5) * sp[6],
+                    p.vy * sp[8] + (rnd() - 0.5) * sp[6],
+                    sp[1] + (sp[2] - sp[1]) * rnd(),
+                    scol,
+                    sp[3],
+                    sp[4],
+                    sp[5]
+                  );
+                  q.flicker = sp[7];
+                  q.hz = 0.0015;
+                  alive.push(q);
+                }
+              }
+            }
+            alive.push(p);
+          }
+          for (var di = 0; di < dead.length; di++) dead[di].onDeath(this, dead[di]);
+          this.parts = alive;
+
+          var kf = Math.exp(-dt * 5);
+          this.F[0] *= kf;
+          this.F[1] *= kf;
+          this.F[2] *= kf;
+          this.t = t + dt;
+          if (this.ci >= cues.length && this.t > this.end) this.done = true;
+        };
+
+        // ------------------------------------------------------------------
+        // 연출 대본: 실제 불꽃축제처럼 막(幕) 단위로 구성
+        // ------------------------------------------------------------------
+        function buildProgram(rng) {
+          var cues = [],
+            t,
+            k,
+            x,
+            tt,
+            d,
+            c;
+          function add(time, name, o) {
+            cues.push([time, name, o || {}]);
+          }
+          function C() {
+            return rng.choice(BRIGHT);
+          }
+
+          // 오프닝: 고요한 밤하늘 -> 가장 큰 포탄이 3초 동안 올라가 터진다 -> 잔상을 감상할 시간
+          add(1.0, "opening");
+          t = 10.5;
+
+          // 1막 서곡: 가운데에서 바깥으로, 좌우 대칭 쌍 타상
+          var kinds = ["peony", "chrys", "change", "chrys", "pistil", "change"];
+          for (k = 0; k < 6; k++) {
+            var pr = rng.choice(PAIRS);
+            d = 0.13 + 0.055 * k;
+            [0.5 - d, 0.5 + d].forEach(function (xx) {
+              add(t + k * 0.8, "shell", { x: xx, y: 0.46 + 0.05 * k, kind: kinds[k], c: pr[0], c2: pr[1], R: 0.22 + 0.012 * k });
+            });
+          }
+          t += 6 * 0.8 + 0.5;
+          add(t, "shell", { x: 0.5, y: 0.8, kind: "chrys", c: "white", R: 0.34 });
+          add(t + 0.15, "shell", { x: 0.27, y: 0.66, kind: "chrys", c: "gold", R: 0.28 });
+          add(t + 0.15, "shell", { x: 0.73, y: 0.66, kind: "chrys", c: "gold", R: 0.28 });
+          t += 2.6;
+
+          // 2막 교량 연출: 다리 위 다섯 곳에서 부채꼴 -> 가운데 큰 부채 -> 주탑 아래 분출 -> 야자수
+          var sites = [0.1, 0.3, 0.5, 0.7, 0.9],
+            pr2 = rng.choice(PAIRS);
+          sites.forEach(function (xx, i) {
+            add(t + i * 0.22, "fan", { x: xx, n: 5, spread: 46, c: pr2[0] });
+          });
+          sites
+            .slice()
+            .reverse()
+            .forEach(function (xx, i) {
+              add(t + 1.6 + i * 0.22, "fan", { x: xx, n: 5, spread: 46, c: pr2[1] });
+            });
+          add(t + 3.3, "fan", { x: 0.5, n: 11, spread: 120, c: "gold", speed: 0.62, crackle: true });
+          add(t + 3.9, "mine", { x: 0.22, c: C() });
+          add(t + 3.9, "mine", { x: 0.78, c: C() });
+          add(t + 4.4, "shell", { x: 0.34, y: 0.64, kind: "palm", c: "gold", R: 0.3 });
+          add(t + 4.9, "shell", { x: 0.66, y: 0.7, kind: "palm", c: "gold", R: 0.3 });
+          t += 6.8;
+
+          // 3막 색채의 정원: 좌우를 번갈아 다양한 포탄 + 사이사이 낮은 대칭 쌍
+          kinds = [
+            "ring",
+            "pistil",
+            "crossette",
+            "change",
+            "ring2",
+            "chrys",
+            "planet",
+            "crossette",
+            "change",
+            "pistil",
+            "ring",
+            "chrys",
+            "crossette",
+            "change",
+          ];
+          for (k = 0; k < kinds.length; k++) {
+            tt = t + k * 0.7 + rng.uniform(-0.08, 0.08);
+            var side = k % 2 === 0 ? -1 : 1;
+            add(tt, "shell", {
+              x: 0.5 + side * rng.uniform(0.08, 0.36),
+              y: rng.uniform(0.5, 0.8),
+              kind: kinds[k],
+              c: C(),
+              c2: C(),
+              R: rng.uniform(0.24, 0.32),
+            });
+            if (k % 3 === 2) {
+              d = rng.uniform(0.2, 0.4);
+              c = C();
+              add(tt + 0.3, "shell", { x: 0.5 - d, y: 0.36, kind: "peony", c: c, R: 0.15 });
+              add(tt + 0.3, "shell", { x: 0.5 + d, y: 0.36, kind: "peony", c: c, R: 0.15 });
+            }
+          }
+          t += kinds.length * 0.7 + 1.4;
+
+          // 4막 모양 불꽃: 하나씩 천천히
+          var shapes = [
+            ["heart", "pink", 0.26, 0.66],
+            ["smiley", "yellow", 0.72, 0.62],
+            ["star", "gold", 0.48, 0.78],
+            ["heart", "red", 0.76, 0.66],
+            ["planet", "cyan", 0.24, 0.62],
+            ["smiley", "yellow", 0.7, 0.72],
+            ["heart", "pink", 0.3, 0.66],
+            ["star", "silver", 0.64, 0.6],
+          ];
+          shapes.forEach(function (sp, i) {
+            add(t + i * 1.15, "shell", { x: sp[2], y: sp[3], kind: sp[0], c: sp[1], c2: C(), R: 0.27 });
+          });
+          t += shapes.length * 1.15 + 1.5;
+
+          // 5막 황금의 밤: 다리에서 나이아가라, 주탑 분수, 버드나무 물결
+          add(t, "niagara", { dur: 12.0 });
+          add(t + 0.4, "gerbs", { dur: 11.0 });
+          for (k = 0; k < 5; k++) add(t + 0.8 + k * 0.7, "shell", { x: 0.12 + 0.19 * k, y: 0.72, kind: "willow", R: 0.34 });
+          for (k = 0; k < 4; k++) {
+            add(t + 4.6 + k * 0.75, "shell", { x: 0.8 - 0.2 * k, y: 0.62, kind: k % 2 ? "palm" : "willow", c: "gold", R: 0.32 });
+          }
+          add(t + 8.4, "shell", { x: 0.5, y: 0.8, kind: "kamuro", R: 0.5 });
+          t += 12.5;
+
+          // 6막 반짝이: 천륜, 스트로브, 크래클 -> 좌우 연발
+          [
+            ["senrin", 0.3, 0.7],
+            ["strobe", 0.7, 0.66],
+            ["crackle", 0.5, 0.8],
+            ["senrin", 0.75, 0.72],
+            ["strobe", 0.25, 0.62],
+            ["crackle", 0.5, 0.6],
+          ].forEach(function (e, i) {
+            add(t + i * 0.9, "shell", { x: e[1], y: e[2], kind: e[0], c: C(), R: 0.3 });
+          });
+          var tc = t + 5.6,
+            n = 13;
+          for (k = 0; k < n; k++) {
+            add(tc + k * 0.12, "shell", { x: 0.07 + (0.86 * k) / (n - 1), y: 0.42, kind: "peony", c: RAINBOW[k % 7], R: 0.13, T: 0.9 });
+          }
+          for (k = 0; k < n; k++) {
+            add(tc + 2.0 + k * 0.12, "shell", { x: 0.93 - (0.86 * k) / (n - 1), y: 0.55, kind: "crackle", c: "gold", R: 0.13, T: 1.0 });
+          }
+          t = tc + 2.0 + n * 0.12 + 2.2;
+
+          // 피날레: 연속 타상 -> 축포 -> 황금 벽 -> 무지개 국화 -> 마지막 대형 카무로 -> 축포
+          var mix = ["chrys", "peony", "ring", "crossette", "pistil", "change", "senrin", "strobe", "palm", "kamuro"];
+          var gap = 0.34;
+          for (k = 0; k < 40; k++) {
+            add(t, "shell", {
+              x: rng.uniform(0.07, 0.93),
+              y: rng.uniform(0.45, 0.85),
+              kind: rng.choice(mix),
+              c: C(),
+              c2: C(),
+              R: rng.uniform(0.22, 0.33),
+              n: 85,
+            });
+            t += gap;
+            gap = Math.max(0.09, gap * 0.94);
+          }
+          [0.25, 0.5, 0.75].forEach(function (xx, i) {
+            // 섬광은 1초에 3번을 넘지 않게
+            add(t + i * 0.4, "burst", { x: xx, y: 0.7 + 0.08 * (i % 2), kind: "salute", R: 0.2 });
+          });
+          t += 1.0;
+          add(t, "niagara", { dur: 9.0 });
+          add(t, "gerbs", { dur: 9.0 });
+          for (k = 0; k < 7; k++) add(t, "shell", { x: 0.08 + 0.14 * k, y: 0.7, kind: "kamuro", R: 0.3, T: 1.6, n: 80 });
+          for (k = 0; k < 6; k++) add(t + 0.4, "shell", { x: 0.15 + 0.14 * k, y: 0.5, kind: "strobe", R: 0.24, T: 1.3, n: 60 });
+          t += 2.6;
+          for (k = 0; k < 9; k++) {
+            add(t + 0.05 * k, "shell", { x: 0.06 + 0.11 * k, y: 0.62 + 0.12 * (k % 2), kind: "chrys", c: RAINBOW[k % 7], R: 0.28, n: 110 });
+          }
+          t += 2.4;
+          add(t, "shell", { x: 0.5, y: 0.66, kind: "kamuro", R: 0.7, T: 2.2, n: 320 });
+          add(t + 0.1, "shell", { x: 0.22, y: 0.58, kind: "kamuro", R: 0.4, T: 2.0, n: 120 });
+          add(t + 0.1, "shell", { x: 0.78, y: 0.58, kind: "kamuro", R: 0.4, T: 2.0, n: 120 });
+          for (k = 0; k < 5; k++) {
+            add(t + 2.8 + k * 0.45, "burst", { x: rng.uniform(0.2, 0.8), y: rng.uniform(0.55, 0.85), kind: "salute", R: 0.2 });
+          }
+          var end = t + 2.8 + 5 * 0.45 + 7.0;
+          cues.sort(function (a, b) {
+            return a[0] - b[0];
+          });
+          return { cues: cues, end: end };
+        }
+
+        // ------------------------------------------------------------------
+        // 화면 그리기: 배경(하늘·섬광·연기) -> 글자 -> 글자 빛번짐
+        // ------------------------------------------------------------------
+        function View(canvas, bloom) {
+          this.canvas = canvas;
+          this.ctx = canvas.getContext("2d", { alpha: false });
+          this.bloomOn = bloom;
+          function mk() {
+            return document.createElement("canvas");
+          }
+          this.glyph = mk();
+          this.gctx = this.glyph.getContext("2d");
+          this.half = mk();
+          this.hctx = this.half.getContext("2d");
+          this.quarter = mk();
+          this.qctx = this.quarter.getContext("2d");
+          this.bgc = mk();
+          this.bgctx = this.bgc.getContext("2d");
+        }
+        View.prototype.resize = function (w, h, dpr, sc) {
+          this.dpr = dpr;
+          this.cw = w / sc.W;
+          this.ch = h / sc.H;
+          var pw = Math.max(1, Math.round(w * dpr)),
+            ph = Math.max(1, Math.round(h * dpr));
+          this.pw = pw;
+          this.ph = ph;
+          this.canvas.width = pw;
+          this.canvas.height = ph;
+          this.glyph.width = pw;
+          this.glyph.height = ph;
+          this.half.width = Math.ceil(pw / 2);
+          this.half.height = Math.ceil(ph / 2);
+          this.quarter.width = Math.ceil(pw / 4);
+          this.quarter.height = Math.ceil(ph / 4);
+          this.bgc.width = sc.HW;
+          this.bgc.height = sc.H;
+          this.bgData = this.bgctx.createImageData(sc.HW, sc.H);
+          var fs = Math.min(this.cw * 1.7, this.ch * 0.86);
+          this.font = fs.toFixed(2) + 'px "DejaVu Sans Mono", Menlo, Consolas, "Liberation Mono", "Courier New", monospace';
+        };
+        View.prototype.render = function (sc, sh) {
+          var W = sc.W,
+            H = sc.H,
+            HW = sc.HW,
+            t = sh.t,
+            fr = sh.F[0],
+            fg = sh.F[1],
+            fb = sh.F[2];
+          var row, col, i, j;
+
+          // 1) 배경: 블록마다 하늘색 + 전체 섬광 + 주변 섬광 + 연기, 작은 그림을 부드럽게 확대
+          var d = this.bgData.data,
+            QR = sc.QR,
+            QG = sc.QG,
+            QB = sc.QB,
+            ZR = sc.ZR,
+            ZG = sc.ZG,
+            ZB = sc.ZB;
+          for (row = 0; row < H; row++) {
+            var base = sc.sky[row],
+              fw = row < sc.D ? 70 : row === sc.water ? 30 : 22;
+            var r0 = base[0] + fr * fw,
+              g0 = base[1] + fg * fw,
+              b0 = base[2] + fb * fw;
+            j = row * HW;
+            for (var bx = 0, p4 = j * 4; bx < HW; bx++, j++, p4 += 4) {
+              var gr = QR[j],
+                gg = QG[j],
+                gb = QB[j],
+                hr = ZR[j],
+                hg = ZG[j],
+                hb = ZB[j];
+              d[p4] = r0 + (92 * gr) / (1 + gr) + (26 * hr) / (1 + hr);
+              d[p4 + 1] = g0 + (92 * gg) / (1 + gg) + (26 * hg) / (1 + hg);
+              d[p4 + 2] = b0 + (92 * gb) / (1 + gb) + (26 * hb) / (1 + hb);
+              d[p4 + 3] = 255;
+            }
+          }
+          this.bgctx.putImageData(this.bgData, 0, 0);
+          var ctx = this.ctx;
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.globalCompositeOperation = "source-over";
+          ctx.globalAlpha = 1;
+          ctx.imageSmoothingEnabled = true;
+          ctx.drawImage(this.bgc, 0, 0, HW, H, 0, 0, HW * 2 * this.cw * this.dpr, H * this.ch * this.dpr);
+
+          // 2) 글자
+          var g = this.gctx;
+          g.setTransform(1, 0, 0, 1, 0, 0);
+          g.clearRect(0, 0, this.pw, this.ph);
+          g.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+          g.font = this.font;
+          g.textAlign = "center";
+          g.textBaseline = "middle";
+          var cw = this.cw,
+            chh = this.ch,
+            last = null;
+
+          var LR = sc.LR,
+            LG = sc.LG,
+            LB = sc.LB,
+            RR = sc.RR,
+            RG = sc.RG,
+            RB = sc.RB;
+          var bch = sc.bch,
+            bk = sc.bk,
+            ov = sc.overlay,
+            hasOv = ov.size > 0;
+          var led = sc.led,
+            ledShift = t * 0.04,
+            water = sc.water;
+          var on = t % 1.6 < 0.55;
+          function lit(b, k) {
+            return rgbStyle(q4(b[0] + fr * k) & 0xf8, q4(b[1] + fg * k) & 0xf8, q4(b[2] + fb * k) & 0xf8);
+          }
+          var bstyle = [
+            lit([92, 100, 128], 110),
+            lit([112, 118, 142], 120),
+            lit([70, 78, 104], 80),
+            lit([62, 68, 92], 70),
+            null,
+            on ? rgbStyle(248, 48, 40) : lit([96, 32, 32], 40),
+          ];
+          var flash = (fr + fg + fb) / 3,
+            stars = sc.stars,
+            sstyle = sc.starStyle,
+            damp = 1 - flash * 0.6,
+            s,
+            k;
+          for (k = 0; k < stars.length; k++) {
+            s = stars[k];
+            var v = s.base * (0.55 + 0.45 * Math.sin(t * s.spd + s.ph)) * damp;
+            if (flash > 1.4 || v < 0.16) {
+              sstyle[k] = null;
+              continue;
+            }
+            var vv = v * 235;
+            sstyle[k] = rgbStyle((s.tint[0] * vv) & 0xf8, (s.tint[1] * vv) & 0xf8, (s.tint[2] * vv) & 0xf8);
+          }
+          var starAt = sc.starAt,
+            wdim1 = rgbStyle(48, 80, 136),
+            wdim2 = rgbStyle(32, 56, 104);
+
+          for (row = 0; row < H; row++) {
+            var y = (row + 0.5) * chh,
+              isWater = row === water;
+            for (col = 0; col < W; col++) {
+              i = row * W + col;
+              var ch = bch[i],
+                style;
+              if (ch !== null) {
+                var kind = bk[i];
+                if (kind === CABLE) style = led[(((ledShift + (col / W) * 0.9) % 1) * 64) & 63];
+                else {
+                  style = bstyle[kind];
+                  if (kind === BEACON && on) ch = "*";
+                }
+              } else {
+                var r = LR[i],
+                  gg2 = LG[i],
+                  b = LB[i],
+                  m = r > gg2 ? r : gg2;
+                if (b > m) m = b;
+                var o = hasOv ? ov.get(i) : undefined;
+                if (o !== undefined) {
+                  ch = o[0];
+                  style = rgbStyle((o[1][0] * 255) & 0xf8, (o[1][1] * 255) & 0xf8, (o[1][2] * 255) & 0xf8);
+                } else if (m >= 0.07) {
+                  ch = m < 0.18 ? "." : m < 0.34 ? ":" : m < 0.6 ? "+" : m < 1.7 ? "*" : m < 3.2 ? "#" : "@";
+                  if (m > 1) {
+                    var kk = 1 / m,
+                      w = Math.min(0.55, (m - 1) * 0.22),
+                      kw = kk * (1 - w) * 255,
+                      ww = w * 255;
+                    style = rgbStyle((r * kw + ww) & 0xf8, (gg2 * kw + ww) & 0xf8, (b * kw + ww) & 0xf8);
+                  } else {
+                    var sc2 = ((0.3 + 0.7 * m) / m) * 255;
+                    style = rgbStyle((r * sc2) & 0xf8, (gg2 * sc2) & 0xf8, (b * sc2) & 0xf8);
+                  }
+                } else if (isWater) {
+                  var jj = col + ((1.6 * Math.sin(t * 2.1 + col * 0.37)) | 0);
+                  if (jj < 0) jj = 0;
+                  else if (jj >= W) jj = W - 1;
+                  r = RR[jj];
+                  gg2 = RG[jj];
+                  b = RB[jj];
+                  m = r > gg2 ? r : gg2;
+                  if (b > m) m = b;
+                  var wave = Math.sin(col * 0.71 + t * 2.6) + 0.6 * Math.sin(col * 0.23 - t * 1.9);
+                  if (m > 0.05) {
+                    ch = wave > -0.4 ? "~" : "-";
+                    var s3 = ((0.22 + 0.62 * (m < 1 ? m : 1)) / m) * 255;
+                    style = rgbStyle((r * s3) & 0xf8, (gg2 * s3) & 0xf8, (b * s3) & 0xf8);
+                  } else if (wave > 1.0) {
+                    ch = "~";
+                    style = wdim1;
+                  } else if (wave > 0.45) {
+                    ch = "-";
+                    style = wdim2;
+                  } else continue;
+                } else {
+                  k = starAt[i];
+                  if (k < 0 || sstyle[k] === null) continue;
+                  ch = stars[k].ch;
+                  style = sstyle[k];
+                }
+              }
+              if (style !== last) {
+                g.fillStyle = style;
+                last = style;
+              }
+              g.fillText(ch, (col + 0.5) * cw, y);
+            }
+          }
+
+          // 3) 빛번짐: 글자 그림을 1/4로 줄였다가 부드럽게 키워서 더한다
+          if (this.bloomOn) {
+            var hc = this.hctx,
+              qc = this.qctx;
+            hc.clearRect(0, 0, this.half.width, this.half.height);
+            hc.drawImage(this.glyph, 0, 0, this.pw, this.ph, 0, 0, this.half.width, this.half.height);
+            qc.clearRect(0, 0, this.quarter.width, this.quarter.height);
+            qc.drawImage(this.half, 0, 0, this.half.width, this.half.height, 0, 0, this.quarter.width, this.quarter.height);
+            ctx.globalCompositeOperation = "lighter";
+            ctx.globalAlpha = 0.8;
+            ctx.drawImage(this.quarter, 0, 0, this.quarter.width, this.quarter.height, 0, 0, this.pw, this.ph);
+            ctx.globalAlpha = 1;
+            ctx.globalCompositeOperation = "source-over";
+          }
+          ctx.drawImage(this.glyph, 0, 0);
+        };
+
+        // ------------------------------------------------------------------
+        // 페이지에 붙이기
+        // ------------------------------------------------------------------
+        function truthy(v) {
+          return v != null && v !== "" && v !== "0" && v !== "false";
+        }
+
+        function readOptions(el) {
+          var q = new URLSearchParams(location.search),
+            ds = el.dataset;
+          function pick(k) {
+            return q.has(k) ? q.get(k) : ds[k];
+          }
+          var seed = pick("seed"),
+            still = pick("still"),
+            fps = parseFloat(pick("fps"));
+          return {
+            seed: seed != null && seed !== "" ? parseInt(seed, 10) >>> 0 : (Math.random() * 2147483647) >>> 0,
+            once: truthy(pick("once")),
+            cell: parseFloat(pick("cell")) || 0,
+            bloom: pick("bloom") == null ? true : truthy(pick("bloom")),
+            still: still != null && still !== "" ? parseFloat(still) : null,
+            fps: isFinite(fps) ? Math.max(10, Math.min(60, fps)) : 30,
+          };
+        }
+
+        function mount(el) {
+          if (el.__fireworks) return el.__fireworks;
+          var opts = readOptions(el);
+          var canvas = document.createElement("canvas");
+          canvas.setAttribute("role", "img");
+          canvas.setAttribute("aria-label", "현수교 위 밤하늘에서 펼쳐지는 ASCII 불꽃놀이 애니메이션");
+          canvas.style.cssText = "display:block;width:100%;height:100%";
+          el.appendChild(canvas);
+          var view = new View(canvas, opts.bloom),
+            master = makeRng(opts.seed),
+            dt = 1 / opts.fps;
+          var sc = null,
+            sh = null,
+            raf = 0,
+            running = false,
+            userPaused = false,
+            offscreen = false,
+            finished = false;
+          var last = 0,
+            acc = 0,
+            lastW = -1,
+            lastH = -1;
+          var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+          var still = opts.still != null ? opts.still : reduce ? 5.4 : null;
+
+          function newShow() {
+            sh = new Show(sc, dt, master.randrange(1073741824));
+          }
+          function renderStill() {
+            newShow();
+            while (sh.t < still) sh.step();
+            view.render(sc, sh);
+          }
+          function layout() {
+            var rect = el.getBoundingClientRect(),
+              w = rect.width,
+              h = rect.height;
+            if (w < 40 || h < 40) return false;
+            if (w === lastW && h === lastH) return false;
+            lastW = w;
+            lastH = h;
+            var cw = opts.cell || Math.max(5, Math.min(11, Math.min(w / 170, h / 60)));
+            if (w / cw < 60) cw = w / 60; // 작은 화면에서도 하늘이 너무 좁지 않게
+            if (h / (2 * cw) < 20) cw = h / 40;
+            cw = Math.max(3, cw);
+            var W = Math.max(20, Math.round(w / cw)),
+              H = Math.max(10, Math.round(h / (2 * cw)));
+            if (!sc || sc.W !== W || sc.H !== H) {
+              sc = new Scene(W, H, master.randrange(1073741824));
+              if (sh) sh.sc = sc;
+            }
+            view.resize(w, h, Math.min(2, window.devicePixelRatio || 1), sc);
+            return true;
+          }
+          function frame(now) {
+            raf = 0;
+            if (!running) return;
+            acc += Math.min(0.25, Math.max(0, (now - last) / 1000));
+            last = now;
+            var steps = 0;
+            while (acc >= dt && steps < 4) {
+              sh.step();
+              acc -= dt;
+              steps++;
+            }
+            if (acc > dt) acc = 0; // 기기가 느리면 그냥 느리게 재생
+            if (steps) view.render(sc, sh);
+            if (sh.done) {
+              if (opts.once) {
+                finished = true;
+                running = false;
+                return;
+              }
+              newShow();
+            }
+            raf = requestAnimationFrame(frame);
+          }
+          function update() {
+            var want = sc !== null && !userPaused && !offscreen && !finished && still === null;
+            if (want && !running) {
+              running = true;
+              last = performance.now();
+              acc = 0;
+              raf = requestAnimationFrame(frame);
+            } else if (!want && running) {
+              running = false;
+              if (raf) cancelAnimationFrame(raf);
+              raf = 0;
+            }
+          }
+          function relayout() {
+            if (!layout()) return;
+            if (still !== null) renderStill();
+            else {
+              if (!sh) newShow();
+              view.render(sc, sh);
+            }
+            update();
+          }
+
+          relayout();
+          if (window.ResizeObserver) new ResizeObserver(relayout).observe(el);
+          else window.addEventListener("resize", relayout);
+          if (window.IntersectionObserver) {
+            new IntersectionObserver(function (entries) {
+              offscreen = !entries[entries.length - 1].isIntersecting;
+              update();
+            }).observe(el);
+          }
+          el.addEventListener("click", function () {
+            if (still !== null) {
+              still = null;
+              userPaused = false;
+            } else if (finished) {
+              finished = false;
+              newShow();
+            } else userPaused = !userPaused;
+            update();
+          });
+          var api = {
+            play: function () {
+              still = null;
+              userPaused = false;
+              update();
+            },
+            pause: function () {
+              userPaused = true;
+              update();
+            },
+            state: function () {
+              return { t: sh ? sh.t : 0, running: running, W: sc && sc.W, H: sc && sc.H, parts: sh ? sh.parts.length : 0 };
+            },
+          };
+          el.__fireworks = api;
+          return api;
+        }
+
+        function init() {
+          var els = document.querySelectorAll("[data-fireworks-festival]");
+          for (var i = 0; i < els.length; i++) mount(els[i]);
+        }
+
+        window.FireworksFestival = { init: init, mount: mount, Scene: Scene, Show: Show, View: View };
+        if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+        else init();
+      })();
+    </script>
+    <!-- ===================== 붙여넣기 끝 ===================== -->
+  </body>
+</html>
